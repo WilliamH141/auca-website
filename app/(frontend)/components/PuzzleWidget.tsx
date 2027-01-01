@@ -1,296 +1,108 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { CSSProperties } from "react";
 import { Chessboard } from "react-chessboard";
-import { Chess, Square } from "chess.js";
+import { Chess } from "chess.js";
+import type { Move, Square } from "chess.js";
+import { PromotionPicker, promotionName } from "./puzzle/PromotionPicker";
+import type { PromotionPiece } from "./puzzle/PromotionPicker";
+import {
+  puzzleDay,
+  readStreak,
+  recordRevealed,
+  recordSolved,
+} from "./puzzle/streak";
 
 type PuzzleData = {
   title: string;
   url: string;
   fen: string;
   pgn: string;
+  publish_time: number;
 };
+
+type Phase = "playing" | "opponent" | "wrong" | "revealing" | "done";
+
+const OPPONENT_DELAY_MS = 500;
+const REVEAL_DELAY_MS = 1000;
+
+const LAST_MOVE_COLOR = "rgba(155, 199, 0, 0.4)";
+const WRONG_MOVE_COLOR = "rgba(255, 0, 0, 0.4)";
+const SELECTED_COLOR = "rgba(255, 255, 0, 0.5)";
+const HINT_COLOR = "rgba(115, 210, 210, 0.75)";
+const HINT_ARROW_COLOR = "#1f8a8a";
+const MOVE_DOT =
+  "radial-gradient(circle, rgba(0,0,0,.18) 24%, transparent 25%)";
+const CAPTURE_RING =
+  "radial-gradient(circle closest-side, transparent 80%, rgba(0,0,0,.22) 82%, rgba(0,0,0,.22) 98%, transparent 100%)";
+const CHECK_GLOW =
+  "radial-gradient(circle, rgba(255,0,0,.9) 0%, rgba(230,0,0,.65) 40%, transparent 72%)";
+
+const SECONDARY_BUTTON =
+  "cursor-pointer rounded-full border thin-border bg-white px-4 py-2 text-sm font-semibold text-slate-700 shadow-sm transition hover:-translate-y-0.5 hover:bg-slate-50";
+const ICON_BUTTON =
+  "flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border thin-border bg-white text-slate-700 shadow-sm transition hover:bg-slate-50 disabled:cursor-default disabled:opacity-40";
+
+/** Labels each move like a scoresheet: "1.", "1…" when Black starts, or nothing. */
+function moveLabel(move: Move, index: number) {
+  const number = move.before.split(" ")[5];
+  if (move.color === "w") return `${number}.`;
+  return index === 0 ? `${number}…` : null;
+}
 
 export function PuzzleWidget() {
   const [puzzle, setPuzzle] = useState<PuzzleData | null>(null);
-  const [game, setGame] = useState<Chess>(new Chess());
-  const [moveIndex, setMoveIndex] = useState(0);
-  const [solved, setSolved] = useState(false);
-  const [showHint, setShowHint] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [solution, setSolution] = useState<Move[]>([]);
   const [loading, setLoading] = useState(true);
-  const [solutionMoves, setSolutionMoves] = useState<string[]>([]);
-  const [hintSquare, setHintSquare] = useState<string | null>(null);
-  const [hintTargetSquare, setHintTargetSquare] = useState<string | null>(null);
-  const [lastMove, setLastMove] = useState<{ from: string; to: string } | null>(
-    null,
-  );
-  const [wrongMove, setWrongMove] = useState(false);
-  const [hintPressed, setHintPressed] = useState(false);
-  const [showArrow, setShowArrow] = useState(false);
-  const [positionBeforeWrongMove, setPositionBeforeWrongMove] = useState<
-    string | null
-  >(null);
-  const [waitingForOpponent, setWaitingForOpponent] = useState(false);
-  const [selectedSquare, setSelectedSquare] = useState<string | null>(null);
-  const [legalMoves, setLegalMoves] = useState<string[]>([]);
-  const [revealing, setRevealing] = useState(false);
-  const [playerColor, setPlayerColor] = useState<"white" | "black">("white");
+  const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    fetchPuzzle();
-  }, []);
+  const [phase, setPhase] = useState<Phase>("playing");
+  /** How many solution moves have been played, counting both sides. */
+  const [ply, setPly] = useState(0);
+  /** Earlier position being looked back at, or null for the live one. */
+  const [viewPly, setViewPly] = useState<number | null>(null);
+  const [wrongMove, setWrongMove] = useState<Move | null>(null);
+  const [revealed, setRevealed] = useState(false);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [promotion, setPromotion] = useState<{
+    from: string;
+    to: string;
+  } | null>(null);
+  /** 0: none, 1: piece to move highlighted, 2: full move shown. */
+  const [hintLevel, setHintLevel] = useState(0);
 
-  const fetchPuzzle = async () => {
-    setLoading(true);
-    setError(null);
+  const [streak, setStreak] = useState(0);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  const loadPuzzle = useCallback(async () => {
     try {
       const res = await fetch("/api/puzzle");
       if (!res.ok) throw new Error("Failed to fetch puzzle");
-      const data = await res.json();
+      const data: PuzzleData = await res.json();
+
+      const game = new Chess();
+      game.loadPgn(data.pgn);
+      const moves = game.history({ verbose: true });
+      if (moves.length === 0) throw new Error("Puzzle has no solution moves");
+
       setPuzzle(data);
-
-      const fullGame = new Chess();
-      fullGame.loadPgn(data.pgn);
-      const allMoves = fullGame.history();
-
-      const puzzleStart = new Chess();
-      puzzleStart.load(data.fen);
-      const puzzleStartMoves = puzzleStart.history().length;
-
-      const solution = allMoves.slice(puzzleStartMoves);
-
-      if (solution.length === 0) {
-        throw new Error("Puzzle has no solution moves");
-      }
-
-      const newGame = new Chess();
-      newGame.load(data.fen);
-
-      setSolutionMoves(solution);
-      setGame(newGame);
-      setPlayerColor(newGame.turn() === "w" ? "white" : "black");
-      setMoveIndex(0);
-      setSolved(false);
-      setShowHint(false);
-      setHintPressed(false);
-      setShowArrow(false);
-    } catch (err) {
+      setSolution(moves);
+      setStreak(readStreak(puzzleDay(data.publish_time)));
+      setError(null);
+    } catch {
       setError("Failed to load puzzle. Please try again.");
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
-  const onDrop = ({
-    sourceSquare,
-    targetSquare,
-  }: {
-    piece: any;
-    sourceSquare: string;
-    targetSquare: string | null;
-  }) => {
-    if (solved || !targetSquare || waitingForOpponent || wrongMove || revealing)
-      return false;
+  useEffect(() => {
+    void loadPuzzle();
+    return () => clearTimeout(timer.current);
+  }, [loadPuzzle]);
 
-    setSelectedSquare(null);
-    setLegalMoves([]);
-
-    const gameCopy = new Chess(game.fen());
-
-    try {
-      const move = gameCopy.move({
-        from: sourceSquare,
-        to: targetSquare,
-        promotion: "q",
-      });
-
-      if (move === null) return false;
-
-      const expectedMove = solutionMoves[moveIndex];
-
-      if (move.san !== expectedMove) {
-        setPositionBeforeWrongMove(game.fen());
-        setGame(gameCopy);
-        setLastMove({ from: sourceSquare, to: targetSquare });
-        setWrongMove(true);
-        setShowHint(false);
-        setHintSquare(null);
-        setHintTargetSquare(null);
-        setHintPressed(false);
-        setShowArrow(false);
-        return true;
-      }
-
-      setGame(gameCopy);
-      setLastMove({ from: sourceSquare, to: targetSquare });
-      setWrongMove(false);
-      setShowHint(false);
-      setHintSquare(null);
-      setHintTargetSquare(null);
-      setHintPressed(false);
-      setShowArrow(false);
-      const newMoveIndex = moveIndex + 1;
-
-      if (newMoveIndex >= solutionMoves.length) {
-        setSolved(true);
-        return true;
-      }
-
-      setMoveIndex(newMoveIndex);
-
-      if (newMoveIndex < solutionMoves.length) {
-        setWaitingForOpponent(true);
-        setTimeout(() => {
-          const opponentGameCopy = new Chess(gameCopy.fen());
-          const opponentMove = solutionMoves[newMoveIndex];
-          const oppMove = opponentGameCopy.move(opponentMove);
-          setGame(opponentGameCopy);
-          setLastMove({ from: oppMove.from, to: oppMove.to });
-          setMoveIndex(newMoveIndex + 1);
-          setWaitingForOpponent(false);
-
-          if (newMoveIndex + 1 >= solutionMoves.length) {
-            setSolved(true);
-          }
-        }, 300);
-      }
-
-      return true;
-    } catch (err) {
-      return false;
-    }
-  };
-
-  const handleReset = () => {
-    if (!puzzle) return;
-    const chess = new Chess();
-    chess.load(puzzle.fen);
-    setGame(chess);
-    setMoveIndex(0);
-    setSolved(false);
-    setShowHint(false);
-    setHintSquare(null);
-    setHintTargetSquare(null);
-    setLastMove(null);
-    setWrongMove(false);
-    setHintPressed(false);
-    setShowArrow(false);
-    setRevealing(false);
-  };
-
-  const handleTryAgain = () => {
-    if (positionBeforeWrongMove) {
-      const restoredGame = new Chess();
-      restoredGame.load(positionBeforeWrongMove);
-      setGame(restoredGame);
-    }
-    setWrongMove(false);
-    setLastMove(null);
-    setHintSquare(null);
-    setHintTargetSquare(null);
-    setHintPressed(false);
-    setShowArrow(false);
-    setPositionBeforeWrongMove(null);
-  };
-
-  const handleSquareClick = ({ square }: { piece: any; square: string }) => {
-    if (solved || waitingForOpponent || wrongMove || revealing) return;
-
-    if (selectedSquare) {
-      if (square === selectedSquare) {
-        setSelectedSquare(null);
-        setLegalMoves([]);
-        return;
-      }
-
-      const result = onDrop({
-        piece: null,
-        sourceSquare: selectedSquare,
-        targetSquare: square,
-      });
-
-      if (result) {
-        setSelectedSquare(null);
-        setLegalMoves([]);
-      } else {
-        const piece = game.get(square as Square);
-        if (piece && piece.color === game.turn()) {
-          setSelectedSquare(square);
-          const moves = game.moves({ square: square as Square, verbose: true });
-          setLegalMoves(moves.map((m) => m.to));
-        } else {
-          setSelectedSquare(null);
-          setLegalMoves([]);
-        }
-      }
-      return;
-    }
-
-    const piece = game.get(square as Square);
-    if (piece && piece.color === game.turn()) {
-      setSelectedSquare(square);
-      const moves = game.moves({ square: square as Square, verbose: true });
-      setLegalMoves(moves.map((m) => m.to));
-    }
-  };
-
-  const handleHint = () => {
-    if (!solutionMoves[moveIndex]) return;
-
-    if (!hintPressed) {
-      const currentGame = new Chess(game.fen());
-      const moves = currentGame.moves({ verbose: true });
-      const nextMove = solutionMoves[moveIndex];
-
-      const matchingMove = moves.find((m) => m.san === nextMove);
-      if (matchingMove) {
-        setHintSquare(matchingMove.from);
-        setHintTargetSquare(matchingMove.to);
-        setShowHint(true);
-        setHintPressed(true);
-      }
-    } else {
-      setShowArrow(true);
-    }
-  };
-
-  const handleReveal = () => {
-    if (!puzzle) return;
-
-    setWrongMove(false);
-    setLastMove(null);
-    setHintSquare(null);
-    setHintTargetSquare(null);
-    setHintPressed(false);
-    setShowArrow(false);
-    setPositionBeforeWrongMove(null);
-
-    const tempGame = new Chess();
-    tempGame.load(puzzle.fen);
-    setGame(tempGame);
-    setRevealing(true);
-
-    let currentMoveIndex = 0;
-    const playNextMove = () => {
-      if (currentMoveIndex >= solutionMoves.length) {
-        setSolved(true);
-        setRevealing(false);
-        return;
-      }
-
-      const nextGame = new Chess(tempGame.fen());
-      nextGame.move(solutionMoves[currentMoveIndex]);
-      tempGame.move(solutionMoves[currentMoveIndex]);
-      setGame(new Chess(nextGame.fen()));
-      setMoveIndex(currentMoveIndex + 1);
-
-      currentMoveIndex++;
-      setTimeout(playNextMove, 1000);
-    };
-
-    playNextMove();
-  };
+  const cancelPromotion = useCallback(() => setPromotion(null), []);
 
   if (loading) {
     return (
@@ -310,7 +122,10 @@ export function PuzzleWidget() {
           {error || "No puzzle available"}
         </p>
         <button
-          onClick={fetchPuzzle}
+          onClick={() => {
+            setLoading(true);
+            void loadPuzzle();
+          }}
           className="cursor-pointer rounded-full accent-bg px-6 py-2 text-sm font-semibold text-white! shadow-sm transition hover:-translate-y-0.5 hover:bg-(--accent-strong)"
         >
           Try Again
@@ -319,70 +134,259 @@ export function PuzzleWidget() {
     );
   }
 
+  const fenAt = (index: number) =>
+    index === 0 ? solution[0].before : solution[index - 1].after;
+
+  const playerColor = solution[0].color === "w" ? "white" : "black";
+  const shownPly = viewPly ?? ply;
+  const isLive = shownPly === ply;
+  const canMove = phase === "playing" && isLive && !promotion;
+  const canBrowse = (phase === "playing" || phase === "done") && !promotion;
+
+  const shownMove =
+    isLive && wrongMove
+      ? wrongMove
+      : shownPly > 0
+        ? solution[shownPly - 1]
+        : null;
+  const position = new Chess(shownMove ? shownMove.after : fenAt(0));
+  const legalMoves =
+    canMove && selected
+      ? position.moves({ square: selected as Square, verbose: true })
+      : [];
+  const hintMove = canMove && hintLevel > 0 ? solution[ply] : null;
+
+  // While choosing a piece, show the pawn already on its promotion square.
+  let boardFen = position.fen();
+  if (promotion) {
+    const preview = new Chess(boardFen);
+    preview.remove(promotion.from as Square);
+    preview.put(
+      { type: "p", color: solution[0].color },
+      promotion.to as Square,
+    );
+    boardFen = preview.fen();
+  }
+
+  const screenColumn = (square: string) => {
+    const file = square.charCodeAt(0) - 97;
+    return playerColor === "white" ? file : 7 - file;
+  };
+  const screenRow = (square: string) => {
+    const rank = Number(square[1]);
+    return playerColor === "white" ? 8 - rank : rank - 1;
+  };
+
+  const clearMarks = () => {
+    setSelected(null);
+    setPromotion(null);
+    setHintLevel(0);
+    setViewPly(null);
+  };
+
+  const finish = () => {
+    setPhase("done");
+    setStreak(recordSolved(puzzleDay(puzzle.publish_time)));
+  };
+
+  const playMove = (from: string, to: string, piece?: PromotionPiece) => {
+    const move = new Chess(fenAt(ply)).move({ from, to, promotion: piece });
+    const expected = solution[ply];
+    clearMarks();
+
+    if (
+      move.from !== expected.from ||
+      move.to !== expected.to ||
+      move.promotion !== expected.promotion
+    ) {
+      setWrongMove(move);
+      setPhase("wrong");
+      return;
+    }
+
+    const next = ply + 1;
+    setPly(next);
+    if (next >= solution.length) {
+      finish();
+      return;
+    }
+
+    setPhase("opponent");
+    timer.current = setTimeout(() => {
+      setPly(next + 1);
+      if (next + 1 >= solution.length) finish();
+      else setPhase("playing");
+    }, OPPONENT_DELAY_MS);
+  };
+
+  /** Plays the move, or asks for a piece first if it promotes. False if illegal. */
+  const tryMove = (from: string, to: string) => {
+    if (!canMove) return false;
+    const candidate = position
+      .moves({ square: from as Square, verbose: true })
+      .find((move) => move.to === to);
+    if (!candidate) return false;
+
+    if (candidate.promotion) {
+      setSelected(null);
+      setPromotion({ from, to });
+    } else {
+      playMove(from, to);
+    }
+    return true;
+  };
+
+  const isOwnPiece = (square: string) =>
+    position.get(square as Square)?.color === solution[0].color;
+
+  const handleSquareClick = ({ square }: { square: string }) => {
+    if (!canMove) return;
+    if (selected && square !== selected && tryMove(selected, square)) return;
+    setSelected(square !== selected && isOwnPiece(square) ? square : null);
+  };
+
+  const handleReset = () => {
+    clearTimeout(timer.current);
+    clearMarks();
+    setPly(0);
+    setWrongMove(null);
+    setRevealed(false);
+    setPhase("playing");
+  };
+
+  const handleTryAgain = () => {
+    clearMarks();
+    setWrongMove(null);
+    setPhase("playing");
+  };
+
+  const handleReveal = () => {
+    clearMarks();
+    setWrongMove(null);
+    setRevealed(true);
+    setPly(0);
+    setPhase("revealing");
+    recordRevealed(puzzleDay(puzzle.publish_time));
+
+    const playNext = (index: number) => {
+      timer.current = setTimeout(() => {
+        setPly(index + 1);
+        if (index + 1 < solution.length) playNext(index + 1);
+        else setPhase("done");
+      }, REVEAL_DELAY_MS);
+    };
+    playNext(0);
+  };
+
+  const browseTo = (index: number) => {
+    setSelected(null);
+    setViewPly(index === ply ? null : index);
+  };
+
+  // Later entries win, so hints and selection stay visible over the last move.
+  const squareStyles: Record<string, CSSProperties> = {};
+  const mark = (square: string, style: CSSProperties) => {
+    squareStyles[square] = { ...squareStyles[square], ...style };
+  };
+  if (shownMove && !promotion) {
+    const backgroundColor =
+      shownMove === wrongMove ? WRONG_MOVE_COLOR : LAST_MOVE_COLOR;
+    mark(shownMove.from, { backgroundColor });
+    mark(shownMove.to, { backgroundColor });
+  }
+  if (position.isCheck()) {
+    const [king] = position.findPiece({ type: "k", color: position.turn() });
+    if (king) mark(king, { backgroundImage: CHECK_GLOW });
+  }
+  if (canMove && selected) mark(selected, { backgroundColor: SELECTED_COLOR });
+  for (const move of legalMoves) {
+    mark(move.to, {
+      backgroundImage: position.get(move.to) ? CAPTURE_RING : MOVE_DOT,
+    });
+  }
+  if (hintMove) {
+    mark(hintMove.from, { backgroundColor: HINT_COLOR });
+    if (hintLevel > 1) mark(hintMove.to, { backgroundColor: HINT_COLOR });
+  }
+
+  const playerMovedLast = shownMove?.color === solution[0].color;
+  const badge =
+    !shownMove || !isLive || promotion
+      ? null
+      : phase === "wrong"
+        ? "wrong"
+        : playerMovedLast &&
+            (phase === "opponent" || (phase === "done" && !revealed))
+          ? "correct"
+          : null;
+
   return (
     <div className="flex flex-col items-center gap-6 rounded-2xl border thin-border bg-white/80 p-6 shadow-sm shadow-black/10 transition hover:-translate-y-1 hover:shadow-lg hover:shadow-black/20 lg:flex-row lg:items-start lg:gap-8 lg:p-8">
       {/* Chess board */}
       <div className="w-full max-w-md mx-auto">
-        <div className="overflow-hidden rounded-lg shadow-md shadow-black/20">
+        <div className="relative overflow-hidden rounded-lg shadow-md shadow-black/20">
           <Chessboard
             options={{
-              position: game.fen(),
-              onPieceDrop: onDrop,
+              position: boardFen,
               boardOrientation: playerColor,
               darkSquareStyle: { backgroundColor: "#b58863" },
               lightSquareStyle: { backgroundColor: "#f0d9b5" },
-              allowDragging:
-                !solved && !waitingForOpponent && !wrongMove && !revealing,
+              allowDragging: canMove,
+              canDragPiece: ({ piece }) =>
+                piece.pieceType[0] === solution[0].color,
+              onPieceDrag: ({ square }) => setSelected(square),
+              onPieceDrop: ({ sourceSquare, targetSquare }) =>
+                targetSquare !== null && tryMove(sourceSquare, targetSquare),
               onSquareClick: handleSquareClick,
-              squareStyles: {
-                ...(selectedSquare
-                  ? {
-                      [selectedSquare]: {
-                        backgroundColor: "rgba(255, 255, 0, 0.5)",
+              squareStyles,
+              arrows:
+                hintMove && hintLevel > 1
+                  ? [
+                      {
+                        startSquare: hintMove.from,
+                        endSquare: hintMove.to,
+                        color: HINT_ARROW_COLOR,
                       },
-                    }
-                  : {}),
-                ...legalMoves.reduce(
-                  (acc, square) => {
-                    acc[square] = {
-                      background:
-                        "radial-gradient(circle, rgba(0,0,0,.15) 25%, transparent 25%)",
-                    };
-                    return acc;
-                  },
-                  {} as Record<string, any>,
-                ),
-                ...(hintSquare
-                  ? {
-                      [hintSquare]: {
-                        backgroundColor: "rgba(115, 210, 210, 0.6)",
-                      },
-                    }
-                  : {}),
-                ...(showArrow && hintTargetSquare
-                  ? {
-                      [hintTargetSquare]: {
-                        backgroundColor: "rgba(115, 210, 210, 0.6)",
-                      },
-                    }
-                  : {}),
-                ...(lastMove
-                  ? {
-                      [lastMove.from]: {
-                        backgroundColor: wrongMove
-                          ? "rgba(255, 0, 0, 0.4)"
-                          : "rgba(155, 199, 0, 0.4)",
-                      },
-                      [lastMove.to]: {
-                        backgroundColor: wrongMove
-                          ? "rgba(255, 0, 0, 0.4)"
-                          : "rgba(155, 199, 0, 0.4)",
-                      },
-                    }
-                  : {}),
-              },
+                    ]
+                  : [],
             }}
           />
+          {badge && shownMove && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute z-20 flex h-[12.5%] w-[12.5%] items-start justify-end"
+              style={{
+                left: `${screenColumn(shownMove.to) * 12.5}%`,
+                top: `${screenRow(shownMove.to) * 12.5}%`,
+              }}
+            >
+              <svg
+                viewBox="0 0 20 20"
+                className={`h-[42%] w-[42%] rounded-full shadow shadow-black/40 ${badge === "correct" ? "bg-green-600" : "bg-red-600"}`}
+                fill="none"
+                stroke="white"
+                strokeWidth="2.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path
+                  d={
+                    badge === "correct"
+                      ? "M5.5 10.5l3 3 6-7"
+                      : "M6.5 6.5l7 7m0-7l-7 7"
+                  }
+                />
+              </svg>
+            </div>
+          )}
+          {promotion && (
+            <PromotionPicker
+              color={playerColor}
+              column={screenColumn(promotion.to)}
+              onPick={(piece) => playMove(promotion.from, promotion.to, piece)}
+              onCancel={cancelPromotion}
+            />
+          )}
         </div>
       </div>
 
@@ -392,59 +396,124 @@ export function PuzzleWidget() {
           <h3 className="text-xl font-bold text-slate-900 font-serif">
             Daily Chess Puzzle
           </h3>
+          <p className="mt-1 text-sm font-semibold text-slate-700">
+            {puzzle.title}
+          </p>
           <p className="mt-1 text-sm text-slate-600">
-            Find the best move for {game.turn() === "w" ? "White" : "Black"}
+            Find the best move for {playerColor === "white" ? "White" : "Black"}
           </p>
         </div>
 
-        {/* Status */}
-        {solved && (
-          <div className="rounded-lg bg-slate-50 border thin-border px-4 py-3">
-            <p className="text-sm font-semibold text-slate-900">Nice work!</p>
-            <p className="text-xs text-slate-600 mt-1">
-              You nailed it. Come back tomorrow for another puzzle.
-            </p>
-          </div>
+        {streak > 0 && (
+          <p className="self-start rounded-full accent-bg-soft px-3 py-1 text-xs font-semibold accent-text-strong">
+            {streak}-day streak
+          </p>
         )}
 
-        {/* Wrong move */}
-        {wrongMove && !solved && (
-          <div className="rounded-lg bg-slate-50 border thin-border px-4 py-3">
-            <p className="text-sm font-semibold text-slate-900">Incorrect</p>
-            <p className="text-xs text-slate-600 mt-1">
-              That's not the best move. Try again or use a hint.
-            </p>
+        {/* Status */}
+        <div role="status" className="empty:hidden">
+          {phase === "done" && (
+            <StatusCard
+              title={revealed ? "That's the solution" : "Nice work!"}
+              body={
+                revealed
+                  ? "Step back through the moves below, or try it yourself."
+                  : "You nailed it. Come back tomorrow for another puzzle."
+              }
+            />
+          )}
+          {phase === "wrong" && (
+            <StatusCard
+              title="Incorrect"
+              body="That's not the best move. Try again or view the solution."
+            />
+          )}
+          {hintMove && hintLevel > 1 && hintMove.promotion && (
+            <StatusCard
+              title="Hint"
+              body={`Promote to a ${promotionName(hintMove.promotion)}.`}
+            />
+          )}
+        </div>
+
+        {/* Moves played so far */}
+        {ply > 0 && (
+          <div className="flex items-start justify-between gap-3">
+            <ol className="flex flex-wrap items-center gap-x-1 gap-y-1 text-sm text-slate-700">
+              {solution.slice(0, ply).map((move, index) => {
+                const label = moveLabel(move, index);
+                const isShown = shownPly === index + 1 && !wrongMove;
+                return (
+                  <li key={index} className="flex items-center gap-1">
+                    {label && <span className="text-slate-500">{label}</span>}
+                    <button
+                      type="button"
+                      disabled={!canBrowse}
+                      aria-current={isShown ? "step" : undefined}
+                      onClick={() => browseTo(index + 1)}
+                      className={`rounded px-1.5 py-0.5 font-semibold enabled:cursor-pointer enabled:hover:bg-(--accent-soft) ${isShown ? "bg-(--accent-soft)" : ""}`}
+                    >
+                      {move.san}
+                    </button>
+                  </li>
+                );
+              })}
+            </ol>
+            <div className="flex shrink-0 gap-1">
+              <button
+                type="button"
+                aria-label="Previous move"
+                disabled={!canBrowse || shownPly === 0}
+                onClick={() => browseTo(shownPly - 1)}
+                className={ICON_BUTTON}
+              >
+                <Chevron d="M12 5l-5 5 5 5" />
+              </button>
+              <button
+                type="button"
+                aria-label="Next move"
+                disabled={!canBrowse || isLive}
+                onClick={() => browseTo(shownPly + 1)}
+                className={ICON_BUTTON}
+              >
+                <Chevron d="M8 5l5 5-5 5" />
+              </button>
+            </div>
           </div>
         )}
 
         {/* Buttons */}
-        {!solved ? (
-          wrongMove ? (
-            <div className="flex flex-wrap gap-2">
+        {phase === "wrong" && (
+          <div className="flex flex-wrap gap-2">
+            <button onClick={handleTryAgain} className={SECONDARY_BUTTON}>
+              Try Again
+            </button>
+            <button onClick={handleReveal} className={SECONDARY_BUTTON}>
+              Show Solution
+            </button>
+          </div>
+        )}
+        {(phase === "playing" || phase === "opponent") && (
+          <div className="flex flex-wrap gap-2">
+            {isLive ? (
               <button
-                onClick={handleTryAgain}
-                className="cursor-pointer rounded-full border thin-border bg-white px-4 py-2 text-sm font-semibold text-slate-700 shadow-sm transition hover:-translate-y-0.5 hover:bg-slate-50"
+                onClick={() => setHintLevel((level) => Math.min(level + 1, 2))}
+                disabled={!canMove || hintLevel === 2}
+                className={`${SECONDARY_BUTTON} disabled:pointer-events-none disabled:opacity-50`}
               >
-                Try Again
+                {hintLevel === 0 ? "Hint" : "Show Move"}
               </button>
+            ) : (
               <button
-                onClick={handleReveal}
-                className="cursor-pointer rounded-full border thin-border bg-white px-4 py-2 text-sm font-semibold text-slate-700 shadow-sm transition hover:-translate-y-0.5 hover:bg-slate-50"
+                onClick={() => browseTo(ply)}
+                className={SECONDARY_BUTTON}
               >
-                Show Solution
+                Back to Puzzle
               </button>
-            </div>
-          ) : (
-            <div className="flex flex-wrap gap-2">
-              <button
-                onClick={handleHint}
-                className="cursor-pointer rounded-full border thin-border bg-white px-4 py-2 text-sm font-semibold text-slate-700 shadow-sm transition hover:-translate-y-0.5 hover:bg-slate-50"
-              >
-                {hintPressed && !showArrow ? "Move" : "Hint"}
-              </button>
-            </div>
-          )
-        ) : (
+            )}
+          </div>
+        )}
+        {phase === "done" && (
           <button
             onClick={handleReset}
             className="cursor-pointer flex items-center gap-2 rounded-full accent-bg px-6 py-2 text-sm font-semibold text-white! shadow-sm transition hover:-translate-y-0.5 hover:bg-(--accent-strong)"
@@ -478,5 +547,31 @@ export function PuzzleWidget() {
         </div>
       </div>
     </div>
+  );
+}
+
+function StatusCard({ title, body }: { title: string; body: string }) {
+  return (
+    <div className="rounded-lg bg-slate-50 border thin-border px-4 py-3">
+      <p className="text-sm font-semibold text-slate-900">{title}</p>
+      <p className="text-xs text-slate-600 mt-1">{body}</p>
+    </div>
+  );
+}
+
+function Chevron({ d }: { d: string }) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      className="h-4 w-4"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d={d} />
+    </svg>
   );
 }
